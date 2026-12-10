@@ -4,7 +4,45 @@
 
 Примітка щодо синтаксису: діаграми виконано у синтаксисі `flowchart` із нотацією C4 у підписах вузлів (`[Person]`, `[System_Ext]`, `[Container: технологія]`). Це гарантує коректний рендеринг у GitHub, де нативна підтримка `C4Context` / `C4Container` є експериментальною.
 
-## 2.1. Контекстне та контейнерне моделювання системи (C4 Model)
+## 2.1. Обґрунтування архітектурної структури, контекстне та контейнерне моделювання системи (C4 Model)
+
+### <a id="section-2-1-rationale"></a>2.1.1. Глобальний архітектурний стиль
+
+Для системи GlucoBuddy обрано подієво-керовану мікросервісну архітектуру з розділенням моделей запису й читання (CQRS). Система складається з восьми прикладних контейнерів (Ingestion Service, Outbox Relay, Projection Service, Gamification Service, Reminder Service, BFF Service, Auth and Audit Service, CGM Adapter), інфраструктурних контейнерів Kong, Keycloak, Apache Kafka, PostgreSQL, TimescaleDB, Redis та стеку спостережуваності ([C4 L2](#diagram-level2)). Розгортання виконується в Docker Compose на стенді 4 vCPU / 8 ГБ RAM.
+
+Вибір стилю визначено трьома вимогами SRS, що конфліктують між собою в синхронній моделі:
+
+1. [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01) вимагає Latency p95 ≤ 200 мс для запису події при 500 RPS. Синхронний шлях запису обмежено однією транзакцією PostgreSQL (INSERT у таблиці event, outbox, idempotency_key). Нарахування XP, оновлення часових рядів і перевірка нагадувань винесені з критичного шляху в асинхронних споживачів Kafka, тому їх тривалість не входить у бюджет 200 мс.
+2. [SRS-NFR-PERF-04](./srs.md#srs-nfr-perf-04) вимагає p95 ≤ 150 мс для запитів читання. Запити опікуна та лікаря обслуговує окрема read-модель: continuous aggregate glucose_hourly у TimescaleDB (не більше 2160 рядків на пацієнта за 90 діб) та ключі Redis. Агрегатні запити не конкурують із транзакціями запису за блокування рядків і буфер PostgreSQL.
+3. [SRS-NFR-REL-02](./srs.md#srs-nfr-rel-02) вимагає доставки at-least-once. Transactional Outbox усуває подвійний запис (dual write): подія і повідомлення фіксуються атомарно, а Outbox Relay публікує їх у Kafka після COMMIT. Втрата брокера призводить до затримки read-моделі, а не до втрати даних ([ADR-001](./adr/0001-choice-of-technology.md)).
+
+Ціна вибраного стилю зафіксована явно. Для навантаження 500 RPS модульний моноліт з асинхронною чергою в PostgreSQL забезпечив би ті самі показники Latency з меншими витратами пам'яті стенда. Мікросервісний поділ прийнято з двох вимірюваних причин: (а) ізоляція відмов — падіння Gamification або Reminder Service не зупиняє прийом показників, що є критичним для безпеки пацієнта; (б) незалежне масштабування трьох consumer groups, кожна з яких має власний offset і метрику lag ([SRS-NFR-SCAL-01](./srs.md#srs-nfr-scal-01)). Мікросервісна побудова також є предметом дослідження за постановкою задачі. Схеми PostgreSQL розміщено в одному інстансі з окремими ролями доступу на сервіс, тому система належить до проміжного класу «мікросервіси зі спільним сервером БД». Цей компроміс зафіксовано як ризик зв'язності через інфраструктуру.
+
+Консистентність між моделями запису й читання є кінцевою (eventual consistency). Допустиме відставання визначено [SRS-NFR-PERF-03](./srs.md#srs-nfr-perf-03): p95 ≤ 2 с від відповіді HTTP 2xx до запису в read-модель. Клієнт отримує eventId одразу після COMMIT і показує подію локально, тому затримка read-моделі не впливає на сценарій реєстрації показника.
+
+### 2.1.2. Патерни мікрорівня
+
+| Патерн | Місце застосування | Проблема, яку вирішує |
+| --- | --- | --- |
+| Ports and Adapters, Dependency Injection | Ingestion Service: 6 портів у пакеті `application`, реалізації в `adapters`, складання в `cmd/ingestion/main.go` | Доменна логіка не імпортує Fiber, pgx та gRPC; адаптер замінюється без зміни use case; модульні тести без БД |
+| Chain of Responsibility | Middleware Ingestion: Recover → Telemetry → JWT → RateLimit → AccessPolicyGuard → Validation | Кожна наскрізна перевірка ізольована; порядок фіксований в одному місці |
+| Repository, Unit of Work | PgEventRepository, PgOutboxWriter, PgTxManager | Атомарність події та outbox ([SRS-FUN-05](./srs.md#srs-fun-05)) без розподілених транзакцій |
+| Transactional Outbox | ingestion.outbox, Outbox Relay | Усуває dual write між PostgreSQL і Kafka |
+| Idempotent Consumer (Inbox) | consumer_inbox, UNIQUE у xp_ledger | Повторна доставка не змінює XP і streak ([SRS-FUN-08](./srs.md#srs-fun-08)) |
+| CQRS | Write: PostgreSQL; Read: TimescaleDB, Redis | Розділення навантаження запису та агрегатного читання |
+| Strategy | XPRule[EventType], оцінювачі умов досягнень за condition_type | Додавання типу досягнення без зміни циклу обробки (алгоритм [2.6.2](#alg-gamification)) |
+| Cache-aside з резервним читанням | BFF: Redis → репліка PostgreSQL | Промах кешу не призводить до відмови ([SRS-NFR-PERF-05](./srs.md#srs-nfr-perf-05)) |
+| Timeout, Retry з експоненційною затримкою, Circuit Breaker | gRPC Authorize (200 мс), ListNotificationTargets (1 с), FCM/APNs (5 с) | Обмежує каскадні збої при деградації залежностей |
+
+Патерн Singleton не застосовується для доступу до даних: пул з'єднань pgx створюється один раз у composition root і передається конструкторами, що зберігає можливість підміни в тестах.
+
+### 2.1.3. Стійкість до збоїв і точки єдиної відмови
+
+Синхронні міжсервісні виклики обмежено двома: Authorize/WriteAuditRecord (Ingestion, BFF → Auth and Audit) та ListNotificationTargets (Reminder → Auth and Audit). Для кожного виклику задано дедлайн, Circuit Breaker (відкриття після 5 послідовних помилок, напіввідкритий стан через 30 с) і правило поведінки при відкритому стані. Для читання медичних даних діє fail-closed: BFF повертає HTTP 503, оскільки доступ без перевірки AccessGrant і без запису аудиту порушує [SRS-FUN-17](./srs.md#srs-fun-17) і [SRS-FUN-18](./srs.md#srs-fun-18). Для запису Ingestion використовує TTL-кеш рішень Authorize (30 с), тому короткочасна недоступність Auth and Audit не зупиняє прийом подій від уже авторизованих користувачів.
+
+Точки єдиної відмови стенда: один брокер Kafka, один primary PostgreSQL, один інстанс Kong. Для Kafka ризик компенсовано outbox; для PostgreSQL — асинхронною реплікою, архівацією WAL і RTO ≤ 30 хв ([SRS-NFR-REL-03](./srs.md#srs-nfr-rel-03)); для Kong — перезапуском контейнера (`restart: unless-stopped`). Відмовостійка конфігурація (3 брокери, replication factor 3, два інстанси Kong за балансувальником) визначена як умова продакшн-розгортання і не входить у межі стенда.
+
+Фінансові витрати хмарного розгортання не оцінювалися; основним ресурсним обмеженням стенда є оперативна пам'ять: Kafka (JVM), Keycloak (JVM) і три СУБД разом займають понад половину з 8 ГБ, що перевіряється навантажувальним тестом [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01).
 
 ### <a id="diagram-level1"></a>C4 Level 1 — System Context Diagram
 
@@ -31,7 +69,7 @@ flowchart TB
   class dexcom,push ext
 ```
 
-**Опис вузлів та зв'язків (L1)**
+#### Опис вузлів та зв'язків (L1)
 
 | Вузол / зв'язок | Опис | Трасування в SRS |
 | --- | --- | --- |
@@ -84,7 +122,7 @@ flowchart LR
   gw -->|"JWKS / HTTP (перевірка JWT)"| idp
   gw -->|"REST / HTTP: POST /v1/events"| ingest
   gw -->|"REST / HTTP: GET /v1/patients/{id}/companion, /v1/patients/{id}/metrics/glucose-summary"| bff
-  gw -->|"REST / HTTP: consent, grants, erasure, PUT /v1/devices/{id}"| auth
+  gw -->|"REST / HTTP: GET /v1/patients, PUT /v1/devices/{id}, consent, grants, erasure"| auth
 
   ingest -->|"SQL / TCP (подія + outbox, 1 транзакція)"| pg
   relay -->|"SQL / TCP (polling outbox)"| pg
@@ -119,7 +157,7 @@ flowchart LR
   class dexcom,push ext
 ```
 
-**Опис контейнерів (L2)**
+#### Опис контейнерів (L2)
 
 | Контейнер | Технологія | Відповідальність | SRS |
 | --- | --- | --- | --- |
@@ -143,7 +181,7 @@ flowchart LR
 
 **Примітка:** усі схеми PostgreSQL (events/outbox, auth, gamification, reminder) розміщуються в одному інстансі з окремими базовими ролями доступу на сервіс; окремі інстанси перевищують ресурси стенду (4 vCPU / 8 ГБ).
 
-**Список зв'язків та протоколів (зведення)**
+#### Список зв'язків та протоколів (зведення)
 
 | Зв'язок | Протокол |
 | --- | --- |
@@ -175,6 +213,7 @@ flowchart TB
   idp["Identity Provider<br/>[Container: Keycloak]"]
   auth["Auth and Audit Service<br/>[Container: NestJS]"]
   pg[("PostgreSQL<br/>[Container: Database]")]
+  redis[("Redis<br/>[Container: Cache]")]
   otel["OTel Collector<br/>[Container]"]
 
   subgraph ING["Ingestion Service [Container: Go + Fiber]"]
@@ -182,6 +221,7 @@ flowchart TB
       rec["RecoverMiddleware<br/>Global Error Handler"]
       tel["TelemetryMiddleware<br/>requestId, OTel trace, structured log"]
       jwt["JWTAuthMiddleware<br/>RS256, JWKS cache"]
+      rl["RateLimitMiddleware<br/>sliding window 100/хв на sub"]
       guard["AccessPolicyGuard<br/>RBAC / ABAC"]
       val["ValidationMiddleware<br/>JSON Schema + ranges"]
     end
@@ -221,7 +261,9 @@ flowchart TB
   cgm -->|"REST / HTTP + service JWT"| rec
   rec -->|"next()"| tel
   tel -->|"next()"| jwt
-  jwt -->|"next()"| guard
+  jwt -->|"next()"| rl
+  rl -->|"next()"| guard
+  rl -->|"RESP / TCP (Lua, ZSET rl:sub)"| redis
   guard -->|"next()"| val
   val -->|"next(), validated DTO"| h
   hl -.->|"HTTP"| gw
@@ -253,7 +295,7 @@ flowchart TB
   aMet -->|"OTLP / gRPC"| otel
 ```
 
-**Технічний опис компонентів**
+#### Технічний опис компонентів
 
 | Компонент | Шар | Роль та взаємодія | SRS |
 | --- | --- | --- | --- |
@@ -272,15 +314,115 @@ flowchart TB
 | GrpcPolicyClient | Outbound | Виклик `Authorize` у Auth and Audit (gRPC / HTTP/2) з TTL-кешем 30 с | [FUN-17](./srs.md#srs-fun-17) |
 | OtelMetricsRecorder | Outbound | Метрики latency/помилок (OTLP / gRPC) | [NFR-PERF-01](./srs.md#srs-nfr-perf-01) |
 
-**Dependency Injection:** усі залежності збираються в composition root (`cmd/ingestion/main.go`) через конструкторну ін'єкцію; `IngestEventUseCase` не імпортує пакети `adapters`. **Патерни:** Chain of Responsibility (middleware), Ports and Adapters, Unit of Work (`TxManager`), Repository, Mapper. **Потік запиту:** Gateway → Recover → Telemetry → JWT → Guard → Validation → Handler → UseCase → (Idempotency, Tx[Repository + Outbox]) → PostgreSQL.
+**Dependency Injection:** усі залежності збираються в composition root (`cmd/ingestion/main.go`) через конструкторну ін'єкцію; `IngestEventUseCase` не імпортує пакети `adapters`. **Патерни:** Chain of Responsibility (middleware), Ports and Adapters, Unit of Work (`TxManager`), Repository, Mapper. **Потік запиту:** Gateway → Recover → Telemetry → JWT → RateLimit → Guard → Validation → Handler → UseCase → (Idempotency, Tx[Repository + Outbox]) → PostgreSQL.
 
 **Трасування до ADR-001:** патерн outbox у `PgOutboxWriter` базується на рішенні про Kafka як брокера, зафіксованому в [ADR-001](./adr/0001-choice-of-technology.md).
 
-## 2.3. Документування архітектурних рішень
+### <a id="section-2-2-core"></a>2.2.1. Опис серверного ядра Ingestion Service
+
+Ingestion Service побудовано за схемою Ports and Adapters з трьома рівнями. Залежності спрямовані всередину: Inbound Layer залежить від Application Layer, Application Layer — від Domain Layer та інтерфейсів (портів), Outbound Layer реалізує порти. Пакет `domain` не імпортує жодного пакета фреймворків (Fiber, pgx, gRPC, OpenTelemetry); перевірка виконується правилом depguard у golangci-lint на етапі CI.
+
+**Inbound Layer (Middleware та Handlers).** Запит проходить ланцюжок middleware у фіксованому порядку, заданому в composition root (`cmd/ingestion/main.go`):
+
+1. RecoverMiddleware перехоплює panic і помилки, повертає RFC 9457 Problem без стеку викликів і внутрішніх повідомлень; деталі пишуться лише в журнал із requestId.
+2. TelemetryMiddleware створює span OpenTelemetry, бере або генерує X-Request-Id, пише структурований журнал (zap, JSON) без тіла запиту і без значень PHI.
+3. JWTAuthMiddleware верифікує RS256-підпис за JWKS (кеш 10 хв, примусове оновлення при невідомому kid), перевіряє iss, aud = glucobuddy-api, exp, nbf з допуском 30 с; алгоритми, відмінні від RS256, відхиляються до перевірки підпису. Результат — незмінна структура Principal {sub, roles} у контексті запиту.
+4. RateLimitMiddleware застосовує sliding window 100 запитів/хв на sub (Redis ZSET `rl:{sub}`, атомарний Lua-скрипт). При недоступності Redis використовується локальний лічильник інстансу з тим самим лімітом, щоб відмова кешу не відкривала необмежений доступ.
+5. AccessPolicyGuard виконує ABAC-перевірку: patientId з тіла порівнюється з Principal через PolicyClient (Authorize, TTL-кеш 30 с). Роль PATIENT допускається лише до власного patientId, CAREGIVER — за активним grant зі scope WRITE_EVENTS, SERVICE_CGM — за активним cgm_connection.
+6. ValidationMiddleware декодує тіло з DisallowUnknownFields (поля, відсутні в DTO, дають 422 UNKNOWN_FIELD — захист від Mass Assignment), перевіряє JSON Schema, діапазони та інтервал occurredAt.
+
+EventsHandler отримує вже валідований DTO, викликає IngestEventUseCase і формує HTTP-відповідь. Handler не має доступу до пулу з'єднань БД і не містить бізнес-правил.
+
+**Core Layer (Application та Domain).** IngestEventUseCase оркеструє алгоритм [2.6.1](#alg-ingest) через шість портів: IdempotencyStore, TxManager, EventRepository, OutboxWriter, PolicyClient, MetricsRecorder. EventMapper перетворює DTO на агрегат Event; конструктор агрегату перевіряє інваріанти DomainRules (рівно одне значення показника для типу події, діапазони, schemaVersion) і повертає доменну помилку, яку Handler мапить на 422. Use case не знає про HTTP-статуси і SQL, тому тестується з in-memory реалізаціями портів (покриття domain та application ≥ 80 %, [SRS-NFR-MNT-01](./srs.md#srs-nfr-mnt-01)).
+
+**Outbound Layer (Adapters).** PgTxManager відкриває транзакцію pgx і передає її адаптерам через контекст (Unit of Work); PgIdempotencyStore, PgEventRepository, PgOutboxWriter виконують лише параметризовані запити ($1…$n), рядкова конкатенація SQL заборонена правилами gosec G201/G202. Сервіс підключається до PostgreSQL роллю `ingestion_rw` з правами INSERT/SELECT/UPDATE лише на схему `ingestion` і SELECT на `core.patient` (timezone). GrpcPolicyClient викликає Authorize з дедлайном 200 мс і Circuit Breaker (sony/gobreaker); OtelMetricsRecorder експортує гістограми latency та лічильники помилок через OTLP.
+
+| Компонент | Рівень | Вхідний інтерфейс | Вихідна залежність | Інваріант |
+| --- | --- | --- | --- | --- |
+| JWTAuthMiddleware | Inbound | HTTP-запит з Authorization | JWKS (Keycloak) | Principal існує лише після валідного RS256 |
+| RateLimitMiddleware | Inbound | Principal.sub | Redis (ZSET) | ≤ 100 запитів за будь-які 60 с на sub |
+| AccessPolicyGuard | Inbound | Principal, patientId | port PolicyClient | Запис лише в дозволений patientId |
+| ValidationMiddleware | Inbound | тіло ≤ 1 КБ | — | Невідомі поля відхиляються |
+| IngestEventUseCase | Application | DTO | 6 портів | Подія, outbox і ключ — в одній транзакції |
+| Event, DomainRules | Domain | значення DTO | — | Рівно одне значення показника, діапазони |
+| Pg* adapters | Outbound | порти | PostgreSQL (`ingestion_rw`) | Лише параметризовані запити |
+| GrpcPolicyClient | Outbound | port PolicyClient | Auth and Audit (gRPC) | Дедлайн 200 мс, Circuit Breaker, fail-closed без кешу |
+
+Засоби захисту наскрізно описано в підрозділі [2.3](#section-2-3-appsec).
+
+## 2.3. Документування архітектурних рішень та контур безпеки (Application Security)
 
 | ADR | Рішення | Статус |
 | --- | --- | --- |
 | [ADR-001](./adr/0001-choice-of-technology.md) | Вибір брокера повідомлень: Apache Kafka | Approved |
+
+### <a id="section-2-3-appsec"></a>2.3.1. Контур безпеки: активи та межі довіри
+
+Вхід: [C4 L3](#diagram-level3), [SRS 1.2](./srs.md), [openapi.yaml](./api/openapi.yaml) 1.1.0.
+
+Активи: медичні дані пацієнта (значення глюкози, ХО, інсуліну), ідентифікатори та імена, токени доступу, push-токени, OAuth-токени Dexcom, ключі шифрування. Межі довіри: (1) Mobile App ↔ Kong — публічна мережа; (2) Kong ↔ сервіси — внутрішня мережа Docker backend; (3) сервіси ↔ СУБД і брокер — мережа data без зовнішнього доступу; (4) CGM Adapter і Reminder Service ↔ зовнішні API (Dexcom, FCM, APNs). Порушники: зовнішній анонімний клієнт, автентифікований користувач, що намагається отримати чужі дані (опікун без grant, лікар після відкликання доступу), скомпрометована залежність.
+
+### 2.3.2. Автентифікація та керування сесіями
+
+| Механізм | Реалізація | Параметри |
+| --- | --- | --- |
+| Протокол | OIDC Authorization Code + PKCE (S256), Keycloak 26 | implicit і password grant вимкнено |
+| Зберігання паролів | Keycloak, Argon2id | m = 7168 КБ, t = 5, p = 1 (параметри за замовчуванням Keycloak ≥ 25) |
+| Політика паролів | Keycloak password policy | довжина ≥ 12, notUsername, passwordHistory 3 |
+| Brute-force | Keycloak brute force detection | 5 невдалих спроб → блокування 60 с з подвоєнням до 15 хв; 20 запитів/хв на IP до `/token` на Kong |
+| MFA | Conditional OTP (TOTP) | обов'язково для ролі CLINICIAN |
+| Access-токен | JWT RS256 | TTL 15 хв; aud = glucobuddy-api; ротація ключів підпису кожні 90 діб, попередній ключ зберігається в JWKS до завершення TTL |
+| Refresh-токен | Keycloak | TTL 7 діб; Revoke Refresh Token = ON (одноразовий, повторне використання відкликає сесію) |
+| Зберігання на клієнті | react-native-keychain | iOS Keychain (WhenUnlockedThisDeviceOnly), Android Keystore; AsyncStorage для токенів заборонено |
+| Вихід | `POST /protocol/openid-connect/logout` | відкликання refresh-токена; видалення токенів із Keychain |
+| Міжсервісна автентифікація | Service JWT (client credentials, Keycloak) | gRPC-метадані authorization; кожен метод [authz.proto](./api/authz.proto) перевіряє роль сервісу |
+
+### 2.3.3. Авторизація (RBAC + ABAC)
+
+Політика за замовчуванням — deny. RBAC визначає дозволені операції ролі (BFLA): PATIENT — запис власних подій і читання власного стану; CAREGIVER — читання метрик і запис подій за grant; CLINICIAN — лише читання метрик за grant; SERVICE_CGM — лише `POST /v1/events`. ABAC перевіряє зв'язок суб'єкта з ресурсом (BOLA/IDOR): кожен маршрут із patientId проходить Authorize(sub, patientId, action), рішення приймає Auth and Audit Service за core.access_grant (status = ACTIVE, valid_from ≤ now і now менше за valid_to, scopes містить потрібну дію). Guards реалізовано в кожному сервісі незалежно від Kong: AccessPolicyGuard (Ingestion, Go), PatientAccessGuard (BFF, NestJS), RolesGuard для API-REQ-02 і API-REQ-05. Відмова повертає 403 без розкриття існування пацієнта. Відповіді формуються з окремих response DTO з явним переліком полів (захист від Excessive Data Exposure): created_by, request_id та службові поля назовні не повертаються.
+
+### 2.3.4. Валідація вводу та захист від ін'єкцій
+
+| Загроза | Компонент | Механізм |
+| --- | --- | --- |
+| SQL Injection | Pg* adapters (Go), репозиторії NestJS | Лише параметризовані запити (pgx, node-postgres, $1…$n); правила gosec G201/G202 і semgrep для NestJS у CI; ролі БД з мінімальними правами на схему |
+| Mass Assignment | ValidationMiddleware (Go), ValidationPipe (NestJS) | Go: DisallowUnknownFields + go-playground/validator; NestJS: ValidationPipe {whitelist: true, forbidNonWhitelisted: true, transform: true} з DTO class-validator; невідоме поле → 422 |
+| Ін'єкції в Redis | RateLimitMiddleware, Gamification | Ключі формуються лише з провалідованих UUID; Lua-скрипти отримують дані через KEYS/ARGV, динамічний EVAL заборонено |
+| Отруєні повідомлення Kafka | Споживачі | Перевірка schemaVersion та JSON Schema, невалідні повідомлення — у DLQ без повторів |
+| SSRF | CGM Adapter | HTTP-клієнт з allowlist хоста Dexcom; заборона редиректів і приватних IP-діапазонів |
+| Log Injection | TelemetryMiddleware | Структуровані JSON-журнали (zap, pino); значення полів екрануються серіалізатором |
+| Розмір запиту | Kong, Fiber BodyLimit | 1 КБ для `/v1/events`, 8 КБ для `/v1/devices`; Fiber ReadTimeout 5 с |
+
+### 2.3.5. Криптографія даних
+
+Канал: TLS 1.2+ на Kong (пріоритет TLS 1.3; набори ECDHE з AES-GCM або ChaCha20-Poly1305), HSTS max-age = 31536000. Поля `*_enc` шифруються AES-256-GCM на рівні застосунку: ключ 256 біт із Docker secret, унікальний nonce 96 біт (crypto/rand) на кожне шифрування, AAD = «таблиця:стовпець:id рядка» (запобігає перенесенню шифртексту між рядками), перший байт шифртексту — ідентифікатор ключа для ротації без масового перешифрування. Пошук push-токена виконується за SHA-256 (token_hash) без розшифрування. Томи PostgreSQL, TimescaleDB і Redis розміщено на зашифрованих розділах LUKS ([SRS-NFR-SEC-02](./srs.md#srs-nfr-sec-02), v1.1).
+
+### 2.3.6. Обмеження ресурсів (Rate Limiting, DoS)
+
+Двоступенева схема: Kong (Kong OSS, fixed window) — 600 запитів/хв на IP і 20 запитів/хв на IP для `/token`; сервіси — sliding window 100 запитів/хв на sub у Redis ([SRS-NFR-SEC-03](./srs.md#srs-nfr-sec-03), v1.2). Додаткові межі: розмір тіла (п. 2.3.4), limit ≤ 100 для API-REQ-02, тренд ≤ 336 інтервалів, період ≤ 90 діб, дедлайни gRPC 200 мс / 300 мс / 1 с, тайм-аут upstream Kong 10 с. Зловживання бізнес-потоком (накручування XP масовими подіями) обмежено rate limit, нарахуванням streak не частіше разу на добу та одноразовим присвоєнням досягнень.
+
+### 2.3.7. Секрети та ланцюг постачання
+
+Секрети (ключі AES, client secrets Keycloak, облікові дані FCM/APNs, паролі ролей БД) передаються як Docker secrets і читаються з `/run/secrets`; файли `.env` відсутні в репозиторії (`.gitignore`), gitleaks виконується в pre-commit і в CI ([SRS-NFR-SEC-06](./srs.md#srs-nfr-sec-06)). Залежності: govulncheck (Go), `npm audit --omit=dev --audit-level=high` (NestJS), Trivy для образів (0 CRITICAL/HIGH із наявним виправленням), Dependabot щотижня; SonarQube Quality Gate. Образи збираються з distroless або alpine, запускаються від непривілейованого користувача з read-only файловою системою.
+
+### 2.3.8. Аудит і виявлення інцидентів
+
+Кожне читання медичних даних фіксується в audit.audit_log (WriteAuditRecord), запис — у незмінному рядку ingestion.event ([SRS-FUN-18](./srs.md#srs-fun-18), v1.1). Події безпеки експортуються в Prometheus: лічильники 401, 403, 429 у розрізі sub та IP, події Keycloak LOGIN_ERROR. Правила алертів Grafana: понад 20 відповідей 403 для одного sub за 5 хв (перебір patientId), понад 50 відповідей 401 з одного IP за 5 хв (підбір токенів), ненульовий розмір DLQ. Журнали не містять тіл запитів, значень PHI та токенів.
+
+### 2.3.9. Відповідність OWASP API Security Top 10 (2023)
+
+| Ризик | Механізм захисту в GlucoBuddy |
+| --- | --- |
+| API1 Broken Object Level Authorization | Authorize для кожного patientId; AccessPolicyGuard, PatientAccessGuard; UUIDv7 |
+| API2 Broken Authentication | Keycloak OIDC + PKCE, Argon2id, brute-force detection, RS256 з перевіркою iss/aud/exp, ротація refresh |
+| API3 Broken Object Property Level Authorization | Whitelist DTO на вході, response DTO на виході |
+| API4 Unrestricted Resource Consumption | Rate limiting у двох рівнях, ліміти тіла, пагінація, дедлайни |
+| API5 Broken Function Level Authorization | RolesGuard / RBAC для кожного маршруту, deny за замовчуванням |
+| API6 Unrestricted Access to Sensitive Business Flows | Обмеження XP і streak, rate limit на sub |
+| API7 Server Side Request Forgery | Allowlist хоста Dexcom у CGM Adapter |
+| API8 Security Misconfiguration | CORS вимкнено, HSTS, відсутність стеку в помилках, debug-режими вимкнено в образах |
+| API9 Improper Inventory Management | Версіонований openapi.yaml; `/healthz`, `/metrics`, gRPC не публікуються на Kong |
+| API10 Unsafe Consumption of APIs | Валідація відповідей Dexcom, тайм-аути та Circuit Breaker для FCM/APNs і Dexcom |
 
 ## Матриця трасування «вимога → архітектура → рішення»
 
@@ -512,7 +654,7 @@ erDiagram
   }
 ```
 
-**Розподіл таблиць за схемами**
+#### Розподіл таблиць за схемами
 
 | Схема | Сервіс-власник (C4 L2) | Таблиці |
 | --- | --- | --- |
@@ -524,7 +666,7 @@ erDiagram
 
 Таблиця `consumer_inbox` існує окремо в схемах `gamification` та `reminder` (кожен споживач веде власний журнал оброблених подій).
 
-**Типи ENUM**
+#### Типи ENUM
 
 | Тип | Значення |
 | --- | --- |
@@ -781,7 +923,7 @@ erDiagram
 
 Не застосовуються: GIN (payload jsonb не фільтрується за вмістом), Hash (B-Tree покриває рівність і підтримує UNIQUE), векторні HNSW/IVF (у системі відсутні ембедінги).
 
-**Обґрунтування типів**
+#### Обґрунтування типів
 
 - `uuid` (16 Б) замість `varchar(36)` (37 Б): менший розмір індексів, коректне порівняння. UUIDv7 генерується застосунком (у PostgreSQL 16 відсутня вбудована функція).
 - `numeric(p,s)` замість `real` / `double precision`: точне десяткове значення доз без похибки IEEE 754; діапазони контролюються CHECK.
@@ -810,7 +952,7 @@ erDiagram
 
 **Критичний бізнес-сценарій:** реєстрація показника з гарантією «рівно один запис» при повторах мережі (Idempotency-Key, 201 → 200 Idempotent-Replayed) → асинхронна обробка → читання стану компаньйона та метрик за правами RBAC/ABAC.
 
-**Ключові рішення контракту**
+### 2.5.1. Ключові рішення контракту
 
 - Ідентичність користувача береться лише з JWT (claim `sub`); тіло запиту не містить userId. `patientId` передається явно й перевіряється AccessPolicyGuard (захист від BOLA, OWASP API1).
 - Подія описана через `oneOf` + `discriminator` (eventType): типізовані поля glucoseMmolL, carbsXe, insulinUnits замість рядкового value.
@@ -818,7 +960,7 @@ erDiagram
 - Формат помилок RFC 9457 (`application/problem+json`) з полями code, requestId та errors[].pointer (JSON Pointer).
 - Схема безпеки `bearerAuth` (JWT RS256, [NFR-SEC-01](./srs.md#srs-nfr-sec-01)); 429 з `Retry-After` і `RateLimit-*` ([NFR-SEC-03](./srs.md#srs-nfr-sec-03)); 503 з `Retry-After` для недоступних залежностей.
 
-**Матриця обробки помилок (4xx/5xx)**
+### 2.5.2. Матриця обробки помилок (4xx/5xx) та gRPC-контракт
 
 | Код | code (RFC 9457) | POST /v1/events | GET companion | GET glucose-summary | PUT devices |
 | --- | --- | --- | --- | --- | --- |
@@ -837,11 +979,71 @@ erDiagram
 
 **Валідація:** YAML розібрано парсером без помилок; усі посилання `$ref` розв'язуються; кожна операція має 2xx та повний набір 4xx/5xx. Генерація стабів: `oapi-codegen -generate fiber,types` (Ingestion), `buf generate` (authz.proto).
 
+### <a id="api-topology"></a>2.5.3. Карта інтерфейсних маршрутів системи
+
+Зовнішній периметр — Kong (`https://localhost:8443`). Внутрішні маршрути (gRPC, `/healthz`, `/metrics`) не публікуються на Gateway і доступні лише в мережі Docker backend. Матриця відповідає [openapi.yaml](./api/openapi.yaml) версії 1.1.0 (додано API-REQ-02 з пагінацією) та [authz.proto](./api/authz.proto).
+
+| ID маршруту | Метод / RPC | Шлях (URI) | Вхідні параметри / Payload | Призначення та контейнер-обробник | Доступ |
+| --- | --- | --- | --- | --- | --- |
+| API-REQ-01 | POST | `/v1/events` | Header: Authorization (Bearer JWT), Idempotency-Key (string 16…64, `^[A-Za-z0-9_-]+$`). Body (≤ 1 КБ): EventCreateRequest — oneOf GlucoseEvent / CarbsEvent / InsulinEvent; patientId (uuid), eventType (enum), occurredAt (date-time), source (enum), externalId (string ≤ 64), schemaVersion (1), glucoseMmolL (number 0.6…33.3) / carbsXe (0…30) / insulinUnits (0.05…30) + insulinType | Реєстрація показника; Ingestion Service (Go, Fiber). 201 / 200 (повтор) / 400, 401, 403, 409, 413, 415, 422, 429, 500, 503 | PATIENT (власний patientId), CAREGIVER (grant WRITE_EVENTS), SERVICE_CGM |
+| API-REQ-02 | GET | `/v1/patients` | Query: limit (integer 1…100, default 20), cursor (string ≤ 128, `^[A-Za-z0-9_-]+$`) | Перелік доступних пацієнтів (власний профіль або активні AccessGrant), keyset-пагінація; Auth and Audit Service (NestJS). 200 / 400, 401, 422, 429, 500, 503 | Будь-яка автентифікована роль; результат фільтрується за sub |
+| API-REQ-03 | GET | `/v1/patients/{patientId}/companion` | Path: patientId (uuid). Header: If-None-Match (string ≤ 64) | Стан компаньйона, XP, streak; BFF Service (NestJS). 200 + ETag / 304 / 400, 401, 403, 404, 429, 500, 503 | PATIENT (власний), CAREGIVER (grant READ_METRICS) |
+| API-REQ-04 | GET | `/v1/patients/{patientId}/metrics/glucose-summary` | Path: patientId (uuid). Query: from, to (date-time, 1 доба ≤ to − from ≤ 90 діб), bucket (HOUR ≤ 14 діб / DAY) | TIR, TBR, TAR, Mean, CV, тренд ≤ 336 інтервалів; BFF Service. 200 / 400, 401, 403, 404, 422, 429, 500, 503 | PATIENT, CAREGIVER, CLINICIAN (grant READ_METRICS) |
+| API-REQ-05 | PUT | `/v1/devices/{installationId}` | Path: installationId (uuid). Body (≤ 8 КБ, additionalProperties: false): platform (FCM / APNS), pushToken (string 32…4096), appVersion (semver) | Реєстрація push-токена; Auth and Audit Service. 204 / 400, 401, 422, 429, 500 | Будь-яка автентифікована роль; власник = sub |
+| API-REQ-06 | GET, POST | `/auth/realms/glucobuddy/protocol/openid-connect/{auth, token, certs}` | Authorization Code + PKCE (code_challenge S256); refresh_token grant | Видача та оновлення токенів, JWKS; Keycloak через Kong | Публічний (brute-force detection Keycloak) |
+| API-RPC-01 | rpc | `glucobuddy.authz.v1.AuthorizationService/Authorize` | AuthorizeRequest: subject_id, patient_id (string uuid), action (enum Action), request_id | Рішення RBAC/ABAC; Auth and Audit Service; дедлайн 200 мс | Service JWT: Ingestion, BFF |
+| API-RPC-02 | rpc | `…/WriteAuditRecord` | WriteAuditRecordRequest: user_id, patient_id, action, resource, request_id, trace_id, outcome, occurred_at | Запис audit_log; дедлайн 300 мс | Service JWT: BFF, Ingestion |
+| API-RPC-03 | rpc | `…/ListNotificationTargets` | ListNotificationTargetsRequest: patient_id, include_caregivers (bool) | Цільові пристрої для push; дедлайн 1 с | Service JWT: Reminder |
+
+**Правила периметра Kong (`kong.yml`).**
+
+| Політика | Значення | Плагін Kong OSS |
+| --- | --- | --- |
+| Протокол | Лише HTTPS (TLS 1.2+); HTTP → 426; Strict-Transport-Security: max-age=31536000 | route protocols: [https], response-transformer |
+| Max Body Size | `/v1/events` — 1 КБ; `/v1/devices` — 8 КБ; GET — без тіла | request-size-limiting (size_unit: kilobytes) |
+| Rate limiting (периметр) | 600 запитів/хв на IP, fixed window; 20 запитів/хв на IP для `/auth/…/token` | rate-limiting (limit_by: ip) |
+| Rate limiting (користувач) | 100 запитів/хв на sub, sliding window у Redis ([SRS-NFR-SEC-03](./srs.md#srs-nfr-sec-03), v1.2) | RateLimitMiddleware у сервісах (Kong OSS не підтримує sliding window) |
+| CORS | Заборонено: браузерні origin не обслуговуються, клієнт — нативний застосунок; плагін cors вимкнено, preflight OPTIONS → 405 | — |
+| Заголовки | Authorization, Idempotency-Key не логуються; X-Request-Id генерується, якщо відсутній | correlation-id, file-log з фільтром заголовків |
+
+### 2.5.4. Наскрізні потоки даних (Data Flows)
+
+**DF-01. Реєстрація показника (API-REQ-01).**
+
+1. Mobile App серіалізує EventCreateRequest (≤ 1 КБ), додає Authorization: Bearer (токен із Keychain/Keystore) та Idempotency-Key і надсилає HTTPS `POST /v1/events`.
+2. Kong: термінація TLS 1.2+; request-size-limiting відхиляє тіло понад 1 КБ (413) до передачі в сервіс; rate-limiting за IP (600/хв); correlation-id додає X-Request-Id; маршрут у мережу backend (HTTP).
+3. Ingestion: JWTAuthMiddleware перевіряє підпис RS256 за кешованим JWKS, iss, aud, exp (допуск розбіжності годинника 30 с); RateLimitMiddleware — 100/хв на sub (ZSET у Redis, при недоступності Redis — локальний лічильник інстансу); AccessPolicyGuard порівнює patientId із тіла з рішенням Authorize (захист від BOLA/IDOR); ValidationMiddleware — strict decoding (DisallowUnknownFields), діапазони.
+4. Ingestion → PostgreSQL: одна транзакція з параметризованими запитами pgx ($1…$n): idempotency_key, event, outbox. Відповідь 201.
+5. Outbox Relay → Kafka: топік `glucose.events`, key = patientId, acks = all, заголовок traceparent.
+6. Kafka → Projection (TimescaleDB), Gamification (PostgreSQL + Redis), Reminder (PostgreSQL). Наскрізний traceId з кроку 2 присутній у журналах усіх сервісів ([SRS-NFR-MNT-02](./srs.md#srs-nfr-mnt-02)).
+
+**DF-02. Читання метрик (API-REQ-04).**
+
+1. Mobile App: HTTPS `GET /v1/patients/{patientId}/metrics/glucose-summary?from=…&to=…&bucket=DAY`. Параметри запиту не містять персональних даних і токенів; patientId є UUIDv7 без семантики.
+2. Kong: TLS, rate-limiting за IP, маршрут до BFF.
+3. BFF: JwtAuthGuard (RS256) → ThrottlerGuard (100/хв на sub, Redis) → ValidationPipe (whitelist, forbidNonWhitelisted, transform; перевірка періоду 1…90 діб) → PatientAccessGuard: gRPC Authorize(sub, patientId, READ_METRICS); allowed = false → 403 без розкриття існування пацієнта.
+4. BFF → TimescaleDB (роль `bff_ro`, лише SELECT): агрегування glucose_hourly з `time_bucket('1 day', bucket, timezone => patient_tz)`; обчислення TIR, Mean, CV.
+5. BFF → Auth and Audit: WriteAuditRecord (outcome = ALLOWED); помилка запису аудиту → 503 (fail-closed).
+6. Відповідь 200 application/json, Cache-Control: no-store (медичні дані не кешуються проміжними вузлами).
+
+**DF-03. Перелік пацієнтів (API-REQ-02, пагінація).**
+
+1. Mobile App: `GET /v1/patients?limit=20`.
+2. Auth and Audit: вибірка з core.access_grant JOIN core.patient за grantee_id = sub і status = 'ACTIVE' плюс власний профіль; сортування (created_at, id); LIMIT limit + 1.
+3. Якщо повернено limit + 1 рядків, nextCursor := base64url(created_at, id) останнього елемента. Курсор не містить персональних даних; підробка курсору лише зміщує вибірку в межах уже дозволених рядків; некоректний курсор → 422 (INVALID_CURSOR).
+4. Поле displayName розшифровується (AES-256-GCM) лише для рядків, доступних користувачу.
+
+**DF-04. Синхронізація CGM (CGM Adapter → API-REQ-01).**
+
+1. CGM Adapter кожні 15 хв звертається лише до хоста Dexcom API з allowlist (захист від SSRF) з OAuth 2.0 access-токеном із core.cgm_connection.
+2. Для кожного запису з часом пізніше last_record_at — `POST /v1/events` напряму до Ingestion (мережа backend) із service JWT (роль SERVICE_CGM), source = CGM, externalId = ідентифікатор запису Dexcom, Idempotency-Key = SHA-256(patientId, externalId) у hex (64 символи).
+3. Дублікати відхиляються UNIQUE (patient_id, source, external_id) → 200 з eventId першої події; last_record_at оновлюється після успішної відповіді.
+
 ## <a id="section-2-6"></a>2.6. Моделювання логіки критичних вузлів
 
 Алгоритмізація трьох критичних вузлів на мікрорівні. Вхід: компоненти [C4 L3](#diagram-level3), схема даних [2.4](#section-2-4), контракти [2.5](#section-2-5).
 
-**Правила оформлення (нормоконтроль)**
+### Правила оформлення (нормоконтроль)
 
 | Елемент | Правило |
 | --- | --- |
@@ -1249,3 +1451,162 @@ flowchart TD
 | [FUN-17](./srs.md#srs-fun-17), [FUN-18](./srs.md#srs-fun-18) | access_grant, audit_log, event.created_by | [Authorize, WriteAuditRecord](./api/authz.proto); 403 | [2.6.1](#alg-ingest) (крок 4) |
 | [FUN-19](./srs.md#srs-fun-19) | event.external_id, cgm_connection | [POST /v1/events](./api/openapi.yaml) (source = CGM) | [2.6.1](#alg-ingest) (крок 11) |
 | [FUN-21](./srs.md#srs-fun-21) | erasure_request | 404 після видалення | — |
+
+## <a id="section-2-8"></a>2.8. Моделювання користувацького досвіду та транзакційних сценаріїв (Use Cases)
+
+Вхід: [SRS 1.2](./srs.md), [openapi.yaml](./api/openapi.yaml) 1.1.0, алгоритми [2.6.1](#alg-ingest) та [2.6.3](#alg-reminder).
+
+### <a id="use-case-diagram"></a>2.8.1. Діаграма прецедентів (StarUML)
+
+Діаграму прецедентів побудовано в StarUML (UML 2.5). Вихідна модель: `docs/uml/glucobuddy-usecases.mdj`; експорт: `docs/uml/use-case-glucobuddy.png`.
+
+| Актор | Тип | Розташування | Опис |
+| --- | --- | --- | --- |
+| Авторизований користувач | Первинний, абстрактний (isAbstract) | Ліворуч, вгорі | Узагальнення ролей; асоціація з UC-00 |
+| Дитина (Patient) | Первинний | Ліворуч | Generalization → «Авторизований користувач» |
+| Опікун (Caregiver) | Первинний | Ліворуч | Generalization → «Авторизований користувач» |
+| Лікар (Clinician) | Первинний | Ліворуч | Generalization → «Авторизований користувач» |
+| Планувальник (Timer) | Первинний | Ліворуч, внизу | Ініціює прецеденти за часом (стереотип «timer») |
+| Dexcom API | Вторинний (стереотип «system») | Праворуч | Постачальник CGM-даних |
+| FCM / APNs | Вторинний (стереотип «system») | Праворуч | Доставка push-повідомлень |
+
+| ID | Прецедент (у межах Subject «GlucoBuddy») | Направлені асоціації | include / extend |
+| --- | --- | --- | --- |
+| UC-00 | Автентифікуватися (OIDC) | Авторизований користувач → UC-00 | Ціль «include» від UC-01, UC-03, UC-04, UC-07, UC-08, UC-09 |
+| UC-01 | Зареєструвати показник | Дитина → UC-01; Опікун → UC-01 | «include» UC-00, UC-10, UC-11; UC-12 «extend» UC-01 |
+| UC-02 | Синхронізувати дані CGM | Планувальник → UC-02; UC-02 → Dexcom API | «include» UC-01 |
+| UC-03 | Переглянути стан компаньйона | Дитина → UC-03 | «include» UC-00, UC-10 |
+| UC-04 | Переглянути метрики глюкози | Опікун → UC-04; Лікар → UC-04 | «include» UC-00, UC-10; UC-13 «extend» UC-04 |
+| UC-05 | Надіслати нагадування | Планувальник → UC-05; UC-05 → FCM / APNs | Extension point «подію не зареєстровано за 15 хв» |
+| UC-06 | Ескалювати пропуск опікуну | UC-06 → Опікун; UC-06 → FCM / APNs | UC-06 «extend» UC-05 |
+| UC-07 | Зареєструвати пристрій для push | Дитина, Опікун → UC-07 | «include» UC-00 |
+| UC-08 | Надати доступ лікарю | Опікун → UC-08 | «include» UC-00 |
+| UC-09 | Запросити видалення даних | Опікун → UC-09 | «include» UC-00 |
+| UC-10 | Перевірити право доступу до пацієнта | — | Внутрішній (DRY) |
+| UC-11 | Оновити прогрес гейміфікації | — | Включений у UC-01 |
+| UC-12 | Повернути збережену відповідь на повтор | — | Extension point UC-01 «повторний Idempotency-Key» |
+| UC-13 | Відмовити без активного AccessGrant | — | Extension point UC-04 «grant відсутній» |
+
+### <a id="uc-01"></a>2.8.2. UC-01. Зареєструвати показник глюкози
+
+| Атрибут | Значення |
+| --- | --- |
+| ID та назва | UC-01: Зареєструвати показник глюкози |
+| Первинний актор | Дитина (альтернативно Опікун, AF-01C) |
+| Вторинні актори | Відсутні (обробка виконується внутрішніми контейнерами) |
+| Короткий опис | Фіксація виміру глюкози з гарантією «рівно один запис» при повторах мережі та оновлення ігрового прогресу |
+| Вимоги SRS | [FUN-01…05](./srs.md#srs-fun-01), [FUN-08…11](./srs.md#srs-fun-08); [NFR-PERF-01](./srs.md#srs-nfr-perf-01), [NFR-PERF-03](./srs.md#srs-nfr-perf-03) |
+
+**Preconditions (продуктові):**
+
+- P1. Сесія дитини автентифікована: access-токен RS256 дійсний (TTL 15 хв) або дійсний refresh-токен у Keychain/Keystore; claim roles містить PATIENT.
+- P2. Профіль пацієнта існує, guardian_consent має запис із revoked_at IS NULL ([FUN-20](./srs.md#srs-fun-20)); patient.timezone заповнено.
+- P3. Відкрито екран «Новий вимір»; клієнт згенерував Idempotency-Key (UUID, 36 символів) для цього введення.
+
+**Preconditions (інфраструктурні):**
+
+- P4. Kong приймає TLS 1.2+; JWKS Keycloak доступний або закешований сервісом (10 хв).
+- P5. Ingestion Service у стані healthy (`GET /healthz` = 200); пул pgx має вільні з'єднання.
+- P6. PostgreSQL primary приймає запис: `pg_is_in_recovery()` = false; таблиці ingestion.event, ingestion.outbox, ingestion.idempotency_key доступні ролі `ingestion_rw`.
+- P7. Доступність Kafka, Redis і TimescaleDB не є передумовою кроків 1–5 (потрібна лише для кроків 6–8; Redis для rate limit має локальний резервний лічильник).
+
+**Main Success Scenario (Happy Path):**
+
+| Крок | Дія актора | Реакція та відповідь системи |
+| --- | --- | --- |
+| 1 | Дитина вводить 6,4 ммоль/л і час виміру | Mobile App перевіряє формат числа, формує тіло EventCreateRequest (eventType = GLUCOSE, source = MANUAL, schemaVersion = 1) |
+| 2 | Дитина підтверджує збереження | Mobile App надсилає `POST /v1/events` з Authorization: Bearer та Idempotency-Key. Kong: термінація TLS, перевірка розміру тіла ≤ 1 КБ, rate limit за IP (fixed window 600/хв), маршрутизація до Ingestion |
+| 3 | — | Ingestion middleware: JWTAuthMiddleware перевіряє підпис RS256, iss, aud = glucobuddy-api, exp; RateLimitMiddleware (sliding window 100/хв на sub, Redis); AccessPolicyGuard викликає Authorize(sub, patientId, WRITE_EVENTS) або бере рішення з TTL-кешу 30 с; ValidationMiddleware перевіряє JSON Schema і діапазон 0,6…33,3 |
+| 4 | — | IngestEventUseCase: BEGIN; INSERT INTO ingestion.idempotency_key … ON CONFLICT DO NOTHING (1 рядок); SELECT timezone FROM core.patient; INSERT INTO ingestion.event; INSERT INTO ingestion.outbox; UPDATE idempotency_key SET response_status = 201, response_body; COMMIT |
+| 5 | Дитина бачить підтвердження | Відповідь 201 {eventId, receivedAt, status: ACCEPTED}, заголовок X-Request-Id; клієнт додає подію до локальної стрічки |
+| 6 | — | Outbox Relay (polling 100 мс): SELECT … FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED; публікація в `glucose.events` (key = patientId, acks = all); UPDATE outbox SET published_at = now() |
+| 7 | — | Projection: INSERT INTO glucose_reading … ON CONFLICT (event_id, ts) DO NOTHING. Gamification: алгоритм 2.6.2 (consumer_inbox, xp_ledger, daily_activity, streak), запис `companion:{patientId}` у Redis з новою version. Reminder: UPDATE reminder_instance SET status = 'ACKNOWLEDGED' для відповідного SENT-нагадування |
+| 8 | Дитина відкриває екран компаньйона | `GET /v1/patients/{patientId}/companion` з If-None-Match; BFF: Authorize, HGETALL `companion:{patientId}`, WriteAuditRecord; відповідь 200 з новим ETag і оновленими XP та streak |
+
+**Postconditions:**
+
+- Q1. ingestion.event містить рівно один рядок для пари (user_id, Idempotency-Key); idempotency_key зберігає відповідь 201 до expires_at = created_at + 24 год.
+- Q2. outbox.published_at заповнено; повідомлення має offset у партиції, визначеній patientId.
+- Q3. glucose_reading містить рядок; continuous aggregate glucose_hourly враховує вимір після найближчого refresh (≤ 5 хв).
+- Q4. consumer_inbox містить пари (gamification, eventId) і (reminder, eventId); xp_ledger — EVENT_LOGGED (+10 XP); daily_activity.glucose_count збільшено на 1.
+- Q5. Ключ `companion:{patientId}` має version, більшу за попередню; audit_log містить запис READ_COMPANION для кроку 8.
+- Q6. Час від кроку 5 до кроку 7 не перевищує 2 с для p95 ([NFR-PERF-03](./srs.md#srs-nfr-perf-03)).
+
+**Alternative Flows:**
+
+| ID | Старт із кроку | Умова-тригер | Алгоритм обробки | Повернення на крок |
+| --- | --- | --- | --- | --- |
+| AF-01A | 3 | Значення поза діапазоном 0,6…33,3 ммоль/л (поріг конфігурується сервером і не відомий клієнту) | Система: 422, code = VALIDATION_FAILED, errors[0].pointer = /glucoseMmolL. Актор: виправляє значення; клієнт генерує новий Idempotency-Key | 1 |
+| AF-01B | 3 | occurredAt поза інтервалом [now − 30 діб; now + 5 хв] (неправильний годинник пристрою) | Система: 422, code = OUT_OF_RANGE, pointer = /occurredAt. Актор: підтверджує фактичний час | 1 |
+| AF-01C | 2 | Показник вносить Опікун за дитину | Система: Authorize перевіряє core.access_grant (status = ACTIVE, scopes містить WRITE_EVENTS); event.created_by = id опікуна | 4 |
+| AF-01D | 5 | Відповідь втрачена (тайм-аут мережі після COMMIT), клієнт повторює запит із тим самим Idempotency-Key | Система: INSERT idempotency_key повертає 0 рядків, SHA-256 тіла збігається → 200, Idempotent-Replayed: true, той самий eventId; новий рядок event не створюється | 5 |
+| AF-01E | 3 | Access-токен прострочений | Система: 401, WWW-Authenticate: error = invalid_token. Клієнт: refresh_token grant у Keycloak, повтор запиту з тим самим Idempotency-Key | 2 |
+| AF-01F | 4 | Той самий Idempotency-Key надіслано з іншим тілом (помилка клієнта при редагуванні) | Система: 422, code = IDEMPOTENCY_KEY_REUSED. Клієнт генерує новий ключ | 2 |
+
+**Exception Flows:**
+
+| ID | Назва збою | Умова тригеру | Дії для UI / користувача | Технічні дії сервера та БД |
+| --- | --- | --- | --- | --- |
+| EF-01A | Недоступність PostgreSQL | Помилки SQLSTATE класу 08 або 40001/40P01 після 3 повторів (100, 200, 400 мс) | Повідомлення «Вимір збережено на пристрої, синхронізація відбудеться автоматично»; запис у локальній черзі з тим самим Idempotency-Key | ROLLBACK: жодного рядка в event/outbox/idempotency_key; відповідь 503, Retry-After = 5; метрика ingestion_db_errors_total; клієнт повторює з експоненційною затримкою до 24 год (строк дії ключа) |
+| EF-01B | Відмова брокера Kafka | Outbox Relay не отримує підтвердження acks = all | Користувач отримав 201; компаньйон оновлюється із затримкою | outbox.attempts += 1, повтор з експоненційною затримкою до 30 с; алерт Grafana, якщо найстаріший неопублікований запис старший за 60 с; втрати даних немає ([ADR-001](./adr/0001-choice-of-technology.md)) |
+| EF-01C | Помилка обробки в Gamification | Poison message або Redis недоступний 5 спроб поспіль | Компаньйон показує попередній стан | Повідомлення в gamification.dlq з Reason; offset зафіксовано; BFF читає знімок із репліки PostgreSQL; алерт на ненульовий розмір DLQ |
+| EF-01D | Недоступність Auth and Audit при порожньому кеші | Authorize перевищує дедлайн 200 мс або Circuit Breaker відкритий | Повідомлення про тимчасову недоступність; запис у локальній черзі | Відповідь 503, code = DEPENDENCY_UNAVAILABLE; транзакція не відкривається (fail-closed) |
+
+### <a id="uc-05"></a>2.8.3. UC-05 / UC-06. Надіслати нагадування та ескалювати пропуск
+
+| Атрибут | Значення |
+| --- | --- |
+| ID та назва | UC-05: Надіслати нагадування (з розширенням UC-06: Ескалювати пропуск опікуну) |
+| Первинний актор | Планувальник (Timer) |
+| Вторинні актори | FCM / APNs; Опікун (отримувач ескалації) |
+| Короткий опис | Нагадування дитині про вимір і повідомлення опікуна, якщо вимір не зареєстровано протягом 15 хв |
+| Вимоги SRS | [FUN-14](./srs.md#srs-fun-14), [FUN-15](./srs.md#srs-fun-15) |
+
+**Preconditions (продуктові):**
+
+- P1. reminder_schedule активний (is_active = true) для пацієнта; на поточну дату створено reminder_instance зі status = SCHEDULED і due_at, обчисленим у patient.timezone.
+- P2. Дитина має щонайменше один core.device_token з revoked_at IS NULL.
+- P3. Щонайменше один опікун має access_grant зі status = ACTIVE (потрібно для UC-06).
+
+**Preconditions (інфраструктурні):**
+
+- P4. Reminder Service виконує ReminderTick кожні 30 с; consumer group reminder має lag менше 1000 повідомлень.
+- P5. Auth and Audit Service відповідає на ListNotificationTargets за ≤ 1 с.
+- P6. Облікові дані FCM (service account, OAuth 2.0) та APNs (ключ .p8, JWT ES256) дійсні; Docker secrets змонтовано.
+
+**Main Success Scenario (Happy Path):**
+
+| Крок | Дія актора | Реакція та відповідь системи |
+| --- | --- | --- |
+| 1 | Планувальник: настає due_at | ReminderTick: SELECT … FROM reminder.reminder_instance WHERE status = 'SCHEDULED' AND due_at ≤ now() LIMIT 100 FOR UPDATE SKIP LOCKED |
+| 2 | — | gRPC ListNotificationTargets(patientId, include_caregivers = false) → список NotificationTarget дитини |
+| 3 | — | Для кожного T[j]: `POST https://fcm.googleapis.com/v1/projects/{id}/messages:send` або HTTP/2 POST до APNs `/3/device/{token}`; тайм-аут 5 с |
+| 4 | — | Хоча б одна відповідь OK → UPDATE reminder_instance SET status = 'SENT', sent_at = now(), version = version + 1 WHERE id = $1 AND version = $2 |
+| 5 | Дитина отримує push і відкриває застосунок | Deep link `glucobuddy://events/new` відкриває екран «Новий вимір» |
+| 6 | Дитина реєструє показник | Виконується [UC-01](#uc-01) (кроки 1–6) |
+| 7 | — | Споживач reminder: подія GLUCOSE з occurredAt ≥ due_at − 15 хв → UPDATE reminder_instance SET status = 'ACKNOWLEDGED', ack_event_id = $eventId WHERE status = 'SENT'; INSERT INTO reminder.consumer_inbox |
+
+**Postconditions:**
+
+- Q1. reminder_instance.status = ACKNOWLEDGED, ack_event_id заповнено, escalated_at IS NULL.
+- Q2. Опікун не отримував повідомлень; метрика reminder_ack_latency_seconds зареєстрована.
+- Q3. Токени з відповіддю UNREGISTERED мають revoked_at.
+
+**Alternative Flows:**
+
+| ID | Старт із кроку | Умова-тригер | Алгоритм обробки | Повернення на крок |
+| --- | --- | --- | --- | --- |
+| AF-05A (UC-06) | 5 | Подію не зареєстровано: status = SENT і sent_at + 15 хв ≤ now(), watermark споживача ≥ дедлайну | Система: ListNotificationTargets(include_caregivers = true), відбір role = CAREGIVER, push опікуну; status = ESCALATED, escalated_at = now(). Актор Опікун: нагадує дитині або вносить показник сам (AF-01C) | 6 |
+| AF-05B | 3 | Один із токенів повертає UNREGISTERED (FCM 404 / APNs 410), інший — OK | Система: UPDATE core.device_token SET revoked_at = now() через Auth and Audit; доставка вважається успішною | 4 |
+| AF-05C | 7 | Подію зареєстровано після ескалації | Система: ack_event_id заповнюється, статус ESCALATED не змінюється (кінцевий) | — (сценарій завершено, мета досягнута) |
+
+**Exception Flows:**
+
+| ID | Назва збою | Умова тригеру | Дії для UI / користувача | Технічні дії сервера та БД |
+| --- | --- | --- | --- | --- |
+| EF-05A | Відмова push-провайдера | FCM/APNs повертає 429/5xx або тайм-аут у 3 спробах | Дитина не отримує нагадування; опікун отримує ескалацію | attempts += 1, due_at := now + 2^attempts хв; після 3-ї спроби status = FAILED, fail_reason = PUSH_FAILED, виклик Escalate |
+| EF-05B | Відсутній пристрій | ListNotificationTargets повертає 0 цілей | Опікун отримує повідомлення «Нагадування не доставлено: пристрій дитини не зареєстровано» | status = FAILED, fail_reason = NO_DEVICE, негайний Escalate |
+| EF-05C | Простій сервісу понад 60 хв | now − due_at > 60 хв при обробці | Застарілі нагадування не надсилаються | status = CANCELLED; лічильник reminder_cancelled_total; запобігання пакету повідомлень після відновлення |
+| EF-05D | Відставання споживача | watermark менший за sent_at + 15 хв | Ескалація відкладається | Повторна перевірка в наступному ReminderTick; через 5 хв після дедлайну ескалація виконується примусово (fail-safe) |
+| EF-05E | Недоступність Auth and Audit | ListNotificationTargets повертає UNAVAILABLE або DEADLINE_EXCEEDED | Нагадування затримується | Обробляється як невдала спроба (EF-05A); Circuit Breaker відкривається після 5 помилок поспіль |
+| EF-05F | Немає опікуна з активним grant | Escalate знаходить 0 цілей ролі CAREGIVER | Повідомлення не надсилається | Метрика reminder_escalation_no_target_total += 1; алерт Grafana адміністратору клініки |
