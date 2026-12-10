@@ -1,10 +1,10 @@
 # Software Requirements Specification (SRS)
 
-Стандарт: ISO/IEC/IEEE 29148. Проєкт: «Цукровий Компаньйон» / GlucoBuddy. Версія: 1.0 (Approved для Розділу 2). Дата: 2026-11-09.
+Стандарт: ISO/IEC/IEEE 29148. Проєкт: «Цукровий Компаньйон» / GlucoBuddy. Версія: 1.2 (Approved для Розділу 2; v1.1 — уточнення SRS-FUN-18 та SRS-NFR-SEC-02 за інтеграційним аудитом ЛР№6, див. [2.7](./2_design.md#section-2-7); v1.2 — уточнення SRS-NFR-SEC-03 за мережевим аудитом ЛР№7, 2026-12-07). Дата версії 1.0: 2026-11-09.
 
 Похідність: вимоги мігровано з розділу «Аналіз предметної області» (ЛР№4, Завд.1–2). Початкові 8 Core Features розбито на 21 атомарну вимогу; матрицю NFR перенесено та уточнено за результатами аудиту.
 
-Пов'язані документи: [Розділ 2. Проєктування архітектури](./2_design.md) · [ADR-001](./adr/0001-choice-of-technology.md)
+Пов'язані документи: [Розділ 2. Проєктування архітектури](./2_design.md) · [ADR-001](./adr/0001-choice-of-technology.md) · [API-контракти](./api/openapi.yaml)
 
 # 1. System Context (Контекст системи)
 
@@ -55,7 +55,7 @@
 | <a id="srs-fun-15"></a>SRS-FUN-15 | Reminder Service повинен надсилати сповіщення-ескалацію опікуну, якщо протягом 15 хв після нагадування подію не зареєстровано. | Reminder | Reminder #1 |
 | <a id="srs-fun-16"></a>SRS-FUN-16 | Auth Service повинен автентифікувати користувачів за OAuth 2.0 / OIDC (Authorization Code + PKCE) і видавати JWT. | Auth & Audit | Auth #1 |
 | <a id="srs-fun-17"></a>SRS-FUN-17 | Auth Service повинен надавати доступ опікуну або лікарю до даних пацієнта лише за активним `AccessGrant` (RBAC + ABAC). | Auth & Audit | Auth #1 |
-| <a id="srs-fun-18"></a>SRS-FUN-18 | Audit Service повинен реєструвати кожне звернення до медичних даних із полями `userId`, `patientId`, `action`, `timestamp`, `requestId`. | Auth & Audit | Auth #1 |
+| <a id="srs-fun-18"></a>SRS-FUN-18 | Audit Service повинен реєструвати кожне звернення до медичних даних із полями `userId`, `patientId`, `action`, `timestamp`, `requestId`. Для операцій запису записом аудиту є рядок журналу подій із полями `created_by`, `request_id`, `received_at` (уточнено в версії 1.1). | Auth & Audit | Auth #1 |
 | <a id="srs-fun-19"></a>SRS-FUN-19 | CGM Adapter повинен опитувати Dexcom API з інтервалом 15 хв і передавати нові показники в Ingestion API. | CGM Adapter | Додано за аудитом |
 | <a id="srs-fun-20"></a>SRS-FUN-20 | Auth Service повинен вимагати підтверджену згоду опікуна перед створенням профілю дитини (GDPR, ст. 8). | Auth & Audit | Додано за аудитом |
 | <a id="srs-fun-21"></a>SRS-FUN-21 | Система повинна видаляти персональні та медичні дані пацієнта протягом 30 діб після запиту опікуна (GDPR, ст. 17). | Auth & Audit | Додано за аудитом |
@@ -76,8 +76,8 @@
 | <a id="srs-nfr-rel-03"></a>SRS-NFR-REL-03 | Надійність | RPO / RTO | ≤ 5 хв / ≤ 30 хв |
 | <a id="srs-nfr-rel-04"></a>SRS-NFR-REL-04 | Надійність | Резервне копіювання та реплікація PostgreSQL | щоденна повна копія зі зберіганням 7 діб; безперервна архівація WAL (`archive_timeout` ≤ 60 с); асинхронна streaming-реплікація |
 | <a id="srs-nfr-sec-01"></a>SRS-NFR-SEC-01 | Безпека | Автентифікація | OAuth 2.0 / OIDC; JWT RS256; TTL access-токена 15 хв; refresh-токен 7 діб із ротацією; алгоритми `none` та HS* відхиляються |
-| <a id="srs-nfr-sec-02"></a>SRS-NFR-SEC-02 | Безпека | Шифрування | TLS ≥ 1.2 (канал); AES-256-GCM (поля PHI у стані спокою) |
-| <a id="srs-nfr-sec-03"></a>SRS-NFR-SEC-03 | Безпека | Rate limiting | ≤ 100 запитів/хв на користувача; відповідь HTTP 429 із заголовком `Retry-After`; алгоритм sliding window на API Gateway |
+| <a id="srs-nfr-sec-02"></a>SRS-NFR-SEC-02 | Безпека | Шифрування | TLS ≥ 1.2 (канал); AES-256-GCM на рівні застосунку для прямих ідентифікаторів і секретів (`app_user.display_name_enc`, `device_token.token_enc`, `cgm_connection.*_token_enc`); значення показників зберігаються псевдонімізовано (UUID без ідентифікаторів) на зашифрованих томах (LUKS, AES-256) з ролями доступу на схему (уточнено в версії 1.1) |
+| <a id="srs-nfr-sec-03"></a>SRS-NFR-SEC-03 | Безпека | Rate limiting | ≤ 100 запитів/хв на користувача (sliding window у RateLimitMiddleware сервісів, Redis); ≤ 600 запитів/хв на IP на API Gateway (fixed window, Kong OSS); відповідь HTTP 429 із заголовком `Retry-After` (уточнено в версії 1.2) |
 | <a id="srs-nfr-sec-04"></a>SRS-NFR-SEC-04 | Безпека | Аудит доступу | 100 % звернень до PHI журналюються (SRS-FUN-18) |
 | <a id="srs-nfr-sec-05"></a>SRS-NFR-SEC-05 | Безпека | Комплаєнс | OWASP API Security Top 10 (0 знахідок рівня High у ZAP API scan); GDPR: мінімізація даних, видалення ≤ 30 діб |
 | <a id="srs-nfr-sec-06"></a>SRS-NFR-SEC-06 | Безпека | Безпека ланцюга постачання | 0 CRITICAL/HIGH із наявним виправленням (Trivy); 0 витоків секретів (gitleaks); SonarQube Quality Gate = Passed |
@@ -110,7 +110,7 @@
 | SRS-NFR-REL-02 | Chaos-тест: зупинка споживача, poison message | Docker CLI, Jest/Go test | XP незмінний; після 5 спроб повідомлення в DLQ |
 | SRS-NFR-REL-03, 04 | Тест відновлення (restore drill) | WAL-G або pgBackRest, bash-скрипт із вимірюванням часу | Відновлення на довільну мітку часу; RPO ≤ 5 хв; RTO ≤ 30 хв |
 | SRS-NFR-SEC-01 | Негативні тести токенів | Jest e2e | Прострочений токен та алгоритми `none`/HS256 відхиляються |
-| SRS-NFR-SEC-02 | Сканування TLS; перевірка шифртексту | testssl.sh, SQL-перевірка | Протоколи нижче TLS 1.2 вимкнено; значення PHI-полів у БД не є відкритим текстом |
+| SRS-NFR-SEC-02 | Сканування TLS; перевірка шифртексту визначених полів та шифрування томів | testssl.sh, SQL-перевірка | Протоколи нижче TLS 1.2 вимкнено; значення полів `*_enc` у БД не є відкритим текстом; томи даних PostgreSQL, TimescaleDB, Redis зашифровані (`cryptsetup status`) |
 | SRS-NFR-SEC-03 | Тест перевищення ліміту | k6 | 101-й запит за хвилину — HTTP 429 з `Retry-After` |
 | SRS-NFR-SEC-06 | Статичний аналіз та сканування | SonarQube, Trivy, gitleaks у GitHub Actions | Quality Gate = Passed; 0 CRITICAL/HIGH; 0 секретів |
 | SRS-NFR-MNT-01 | Звіт покриття | `go test -cover`, Jest `--coverage`, SonarQube | ≥ 80 % для `domain` та `application` |
