@@ -48,7 +48,8 @@
   - [Діаграма прецедентів StarUML](./uml/use-case-glucobuddy.png) (модель: [glucobuddy-usecases.mdj](./uml/glucobuddy-usecases.mdj))
 - [Архітектурні рішення (ADR)](./adr/)
 - [Хмарний робочий файл Розділу 2 — дані, API, алгоритми (Notion)](https://app.notion.com/p/42f230eb886c817a8a4cc0221051d5e1)
-- [Зведений документ Розділу 2 (.docx, для Google Docs)](./Rozdil_2_GlucoBuddy.docx): порядок підрозділів 2.1–2.8 за ЛР№7, рисунки та таблиці пронумеровано, висновки до розділу
+- [Зведений документ Розділу 2 (Google Docs)](https://docs.google.com/document/d/1RsuI3bt613j7snPQ93oWEsorpeRpk9qxacUcgjrCbOE/edit?usp=sharing)
+- [Зведений документ Розділу 2 (.docx)](./Rozdil_2_GlucoBuddy.docx): порядок підрозділів 2.1–2.8 за ЛР№7, рисунки та таблиці пронумеровано, висновки до розділу
 
 ## Календарний план
 
