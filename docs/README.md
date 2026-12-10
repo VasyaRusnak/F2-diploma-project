@@ -45,8 +45,10 @@
   - [2.6. Алгоритми критичних вузлів](./2_design.md#section-2-6)
   - [2.7. Інтеграційний аудит (Production Readiness Report)](./2_design.md#section-2-7)
   - [2.8. Use Cases (діаграма прецедентів, UC-01, UC-05/06)](./2_design.md#section-2-8)
+  - [Діаграма прецедентів StarUML](./uml/use-case-glucobuddy.png) (модель: [glucobuddy-usecases.mdj](./uml/glucobuddy-usecases.mdj))
 - [Архітектурні рішення (ADR)](./adr/)
 - [Хмарний робочий файл Розділу 2 — дані, API, алгоритми (Notion)](https://app.notion.com/p/42f230eb886c817a8a4cc0221051d5e1)
+- [Зведений документ Розділу 2 (.docx, для Google Docs)](./Rozdil_2_GlucoBuddy.docx): порядок підрозділів 2.1–2.8 за ЛР№7, рисунки та таблиці пронумеровано, висновки до розділу
 
 ## Календарний план
 
