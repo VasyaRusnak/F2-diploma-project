@@ -1,0 +1,17 @@
+{
+  "config": {
+    "default": true,
+    "MD013": false,
+    "MD033": { "allowed_elements": ["a", "br"] },
+    "MD024": { "siblings_only": true },
+    "MD029": { "style": "ordered" },
+    "MD004": { "style": "dash" },
+    "MD049": { "style": "underscore" },
+    "MD050": { "style": "asterisk" },
+    "MD040": true,
+    "MD001": true,
+    "MD060": false
+  },
+  "globs": ["docs/**/*.md", "README.md"],
+  "ignores": ["node_modules/**"]
+}

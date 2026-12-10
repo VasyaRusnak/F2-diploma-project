@@ -1,0 +1,52 @@
+name: Docs Quality Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - ".markdownlint-cli2.jsonc"
+      - ".github/docs-forbidden-terms.txt"
+      - ".github/workflows/docs-linter.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  markdownlint:
+    name: Markdown structure (markdownlint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint Markdown in /docs
+        uses: DavidAnson/markdownlint-cli2-action@v25
+        with:
+          config: .markdownlint-cli2.jsonc
+          globs: |
+            docs/**/*.md
+
+  terminology:
+    name: Terminology and slang (forbidden terms)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Scan /docs for slang and Cyrillic transliteration of IT terms
+        run: |
+          set -euo pipefail
+          export LC_ALL=C.UTF-8
+          found=0
+          while IFS= read -r term || [ -n "$term" ]; do
+            [ -z "$term" ] && continue
+            case "$term" in \#*) continue ;; esac
+            if grep -rniI --include='*.md' -- "$term" docs; then
+              echo "::error::Forbidden term found: $term"
+              found=1
+            fi
+          done < .github/docs-forbidden-terms.txt
+          exit "$found"
