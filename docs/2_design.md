@@ -1460,6 +1460,10 @@ flowchart TD
 
 Діаграму прецедентів побудовано в StarUML (UML 2.5). Вихідна модель: `docs/uml/glucobuddy-usecases.mdj`; експорт: `docs/uml/use-case-glucobuddy.png`.
 
+![Діаграма прецедентів GlucoBuddy (StarUML)](./uml/use-case-glucobuddy.png)
+
+_Рисунок 2.8.1 — Діаграма прецедентів системи GlucoBuddy (Subject «GlucoBuddy», 7 акторів, 14 прецедентів)._
+
 | Актор | Тип | Розташування | Опис |
 | --- | --- | --- | --- |
 | Авторизований користувач | Первинний, абстрактний (isAbstract) | Ліворуч, вгорі | Узагальнення ролей; асоціація з UC-00 |
