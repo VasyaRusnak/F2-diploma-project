@@ -1,0 +1,855 @@
+openapi: 3.0.3
+info:
+  title: GlucoBuddy Public API
+  version: 1.1.0
+  description: |
+    REST-контракт між контейнерами Mobile App (React Native) та API Gateway (Kong).
+    Gateway маршрутизує запити до Ingestion Service (Go, Fiber), BFF Service (NestJS)
+    та Auth and Audit Service (NestJS). Трасування: docs/srs.md, docs/2_design.md.
+
+    Формат помилок: RFC 9457 (application/problem+json).
+    Одиниці: глюкоза — ммоль/л; вуглеводи — хлібні одиниці (ХО); інсулін — одиниці (од.).
+    Час: RFC 3339 з явним зсувом; сервер нормалізує значення до UTC.
+    Rate limiting (SRS-NFR-SEC-03, v1.2): 600 запитів/хв на IP (Kong, fixed window) та
+    100 запитів/хв на користувача (sliding window у сервісах, Redis).
+    CORS не підтримується: клієнт — нативний застосунок.
+servers:
+  - url: https://localhost:8443
+    description: Стенд Docker Compose (Kong, TLS 1.2+)
+security:
+  - bearerAuth: []
+tags:
+  - name: Ingestion
+    description: Ingestion Service — прийом подій показників (SRS-FUN-01…05)
+  - name: BFF
+    description: BFF Service — read-моделі для клієнта (SRS-FUN-12, SRS-FUN-13)
+  - name: Devices
+    description: Auth and Audit Service — реєстрація push-токенів (SRS-FUN-14)
+  - name: Access
+    description: Auth and Audit Service — перелік доступних пацієнтів (SRS-FUN-17)
+
+paths:
+  /v1/events:
+    post:
+      tags: [Ingestion]
+      operationId: createEvent
+      summary: Реєстрація події показника (глюкоза, ХО, інсулін)
+      description: |
+        SRS-FUN-01…05. Подія та запис outbox зберігаються в одній транзакції PostgreSQL.
+        Повторний запит з тим самим Idempotency-Key та ідентичним тілом повертає збережену
+        відповідь зі статусом 200 і заголовком Idempotent-Replayed: true (SRS-FUN-04).
+        Повторна подія CGM з тією самою парою (source, externalId) повертає 200 з eventId
+        першої події (SRS-FUN-19).
+
+        Серверні обмеження, не виражені JSON Schema:
+        - occurredAt ∈ [now − 30 діб; now + 5 хв], інакше 422 (code OUT_OF_RANGE);
+        - значення округлюються до точності стовпців БД: glucoseMmolL і carbsXe — 0,1;
+          insulinUnits — 0,05;
+        - невідомі поля відхиляються (strict decoding), 422 (code UNKNOWN_FIELD).
+
+        Авторизація: роль PATIENT — лише власний patientId; роль CAREGIVER — за активним
+        AccessGrant зі scope WRITE_EVENTS; роль SERVICE_CGM — для пацієнтів з активним
+        cgm_connection.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventCreateRequest'
+            examples:
+              glucose:
+                summary: Ручне введення глюкози
+                value:
+                  patientId: 0193a5c2-7d4e-7b1a-9c3f-2e8d4f6a1b20
+                  eventType: GLUCOSE
+                  occurredAt: '2026-12-07T08:15:00+02:00'
+                  source: MANUAL
+                  schemaVersion: 1
+                  glucoseMmolL: 6.4
+      responses:
+        '201':
+          description: Подію прийнято та збережено разом із записом outbox.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventAccepted'
+        '200':
+          description: Повторний запит (той самий Idempotency-Key або дублікат CGM). Повернено збережену відповідь.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/patients/{patientId}/companion:
+    get:
+      tags: [BFF]
+      operationId: getCompanionState
+      summary: Стан ігрового компаньйона, XP, streak та рівень
+      description: |
+        SRS-FUN-12. Джерело — Redis (ключ companion:{patientId}); при відсутності ключа BFF
+        читає знімок із репліки PostgreSQL (схема gamification, роль лише на читання)
+        і повторно заповнює кеш. Підтримується умовний запит через If-None-Match.
+        Кожне звернення реєструється в аудит-журналі (SRS-FUN-18).
+      parameters:
+        - $ref: '#/components/parameters/PatientId'
+        - name: If-None-Match
+          in: header
+          required: false
+          description: Значення ETag з попередньої відповіді.
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: Поточний стан компаньйона.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanionState'
+        '304':
+          description: Стан не змінився з моменту, зафіксованого в ETag.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/patients/{patientId}/metrics/glucose-summary:
+    get:
+      tags: [BFF]
+      operationId: getGlucoseSummary
+      summary: Time in Range, середнє, коефіцієнт варіації та тренд за період
+      description: |
+        SRS-FUN-13. Джерело — continuous aggregate TimescaleDB (glucose_hourly).
+        Обмеження періоду: 1 доба ≤ to − from ≤ 90 діб; bucket=HOUR допускається лише
+        для періоду ≤ 14 діб. Порушення — 422 (code INVALID_PERIOD).
+        Доступ: PATIENT (власні дані), CAREGIVER та CLINICIAN за активним AccessGrant
+        зі scope READ_METRICS. Кожне звернення реєструється в аудит-журналі (SRS-FUN-18).
+      parameters:
+        - $ref: '#/components/parameters/PatientId'
+        - name: from
+          in: query
+          required: true
+          description: Початок періоду включно (RFC 3339).
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          description: Кінець періоду не включно (RFC 3339).
+          schema:
+            type: string
+            format: date-time
+        - name: bucket
+          in: query
+          required: false
+          description: Розмір інтервалу тренду.
+          schema:
+            type: string
+            enum: [HOUR, DAY]
+            default: DAY
+      responses:
+        '200':
+          description: Агреговані метрики глюкози.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GlucoseSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/patients:
+    get:
+      tags: [Access]
+      operationId: listAccessiblePatients
+      summary: Перелік пацієнтів, доступних користувачу
+      description: |
+        SRS-FUN-17. Повертає власний профіль (роль PATIENT) та пацієнтів з активним
+        AccessGrant (ролі CAREGIVER, CLINICIAN). Keyset-пагінація за (created_at, id);
+        cursor є непрозорим значенням base64url і не містить персональних даних.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Кількість елементів на сторінці.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Значення nextCursor з попередньої сторінки.
+          schema:
+            type: string
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]+$'
+      responses:
+        '200':
+          description: Сторінка пацієнтів.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatientPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /v1/devices/{installationId}:
+    put:
+      tags: [Devices]
+      operationId: upsertDevice
+      summary: Реєстрація або оновлення push-токена інсталяції застосунку
+      description: |
+        Ідемпотентна операція (PUT). Токен зберігається в шифрованому вигляді
+        (AES-256-GCM) у таблиці core.device_token; Reminder Service отримує цільові
+        пристрої через gRPC ListNotificationTargets (docs/api/authz.proto).
+      parameters:
+        - name: installationId
+          in: path
+          required: true
+          description: Ідентифікатор інсталяції, згенерований клієнтом (UUID).
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceRegistration'
+      responses:
+        '204':
+          description: Токен збережено.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access-токен Keycloak (OIDC, Authorization Code + PKCE). Алгоритм RS256, TTL 15 хв;
+        алгоритми none та HS* відхиляються (SRS-NFR-SEC-01). Обов'язкові claims:
+        sub, iss, aud=glucobuddy-api, exp, roles (PATIENT | CAREGIVER | CLINICIAN | SERVICE_CGM).
+    oidc:
+      type: openIdConnect
+      openIdConnectUrl: https://localhost:8443/auth/realms/glucobuddy/.well-known/openid-configuration
+      description: Документування потоку отримання токена; у security використовується bearerAuth.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Унікальний ключ запиту в межах користувача (sub). Зберігається 24 год.
+        Повтор з іншим тілом — 422 (code IDEMPOTENCY_KEY_REUSED).
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 64
+        pattern: '^[A-Za-z0-9_-]{16,64}$'
+    PatientId:
+      name: patientId
+      in: path
+      required: true
+      description: Ідентифікатор пацієнта (UUIDv7).
+      schema:
+        type: string
+        format: uuid
+
+  headers:
+    XRequestId:
+      description: Ідентифікатор запиту для кореляції з аудит-журналом і трасуванням.
+      schema:
+        type: string
+        format: uuid
+    IdempotentReplayed:
+      description: Ознака повернення збереженої відповіді.
+      schema:
+        type: boolean
+    ETag:
+      description: Версія стану компаньйона (streak.version).
+      schema:
+        type: string
+        maxLength: 64
+    RetryAfter:
+      description: Кількість секунд до повторної спроби.
+      schema:
+        type: integer
+        minimum: 1
+    RateLimitLimit:
+      description: Ліміт запитів у вікні.
+      schema:
+        type: integer
+    RateLimitRemaining:
+      description: Залишок запитів у поточному вікні.
+      schema:
+        type: integer
+        minimum: 0
+    WWWAuthenticate:
+      description: Схема та причина відмови автентифікації (RFC 6750).
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Синтаксично некоректний запит (не JSON, відсутній Idempotency-Key, некоректний UUID у шляху).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Токен відсутній, прострочений або має недопустимий алгоритм підпису.
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Відсутній активний AccessGrant або роль не має потрібного scope (RBAC/ABAC).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Пацієнта не існує або дані видалено (SRS-FUN-21).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Запит з тим самим Idempotency-Key ще обробляється (code IDEMPOTENCY_IN_PROGRESS).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PayloadTooLarge:
+      description: Тіло запиту перевищує 1 КБ (SRS-NFR-PERF-01).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnsupportedMediaType:
+      description: Content-Type відмінний від application/json.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnprocessableEntity:
+      description: Порушення JSON-схеми, діапазонів значень або періоду (SRS-FUN-02, SRS-FUN-03).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: https://glucobuddy.example/problems/validation-failed
+            title: Validation failed
+            status: 422
+            code: VALIDATION_FAILED
+            requestId: 0193a5c2-8a10-7c2e-b1d4-5f6e7a8b9c0d
+            errors:
+              - pointer: /glucoseMmolL
+                code: OUT_OF_RANGE
+                message: Значення має бути в межах 0.6..33.3
+    TooManyRequests:
+      description: Перевищено ліміт 100 запитів/хв (SRS-NFR-SEC-03).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        RateLimit-Limit:
+          $ref: '#/components/headers/RateLimitLimit'
+        RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimitRemaining'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Внутрішня помилка; деталі не розкриваються (RecoverMiddleware).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Залежність недоступна (PostgreSQL, TimescaleDB, Auth and Audit Service).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    EventType:
+      type: string
+      enum: [GLUCOSE, CARBS, INSULIN]
+    EventSource:
+      type: string
+      enum: [MANUAL, CGM]
+
+    EventBase:
+      type: object
+      required: [patientId, eventType, occurredAt, source, schemaVersion]
+      properties:
+        patientId:
+          type: string
+          format: uuid
+        eventType:
+          $ref: '#/components/schemas/EventType'
+        occurredAt:
+          type: string
+          format: date-time
+          description: Момент виміру або введення (RFC 3339 зі зсувом).
+        source:
+          $ref: '#/components/schemas/EventSource'
+        externalId:
+          type: string
+          maxLength: 64
+          pattern: '^[A-Za-z0-9._:-]{1,64}$'
+          description: Обов'язковий для source=CGM (ідентифікатор запису Dexcom); для MANUAL відсутній.
+        schemaVersion:
+          type: integer
+          enum: [1]
+
+    GlucoseEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventBase'
+        - type: object
+          required: [glucoseMmolL]
+          properties:
+            glucoseMmolL:
+              type: number
+              format: double
+              minimum: 0.6
+              maximum: 33.3
+              description: Концентрація глюкози, ммоль/л.
+    CarbsEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventBase'
+        - type: object
+          required: [carbsXe]
+          properties:
+            carbsXe:
+              type: number
+              format: double
+              minimum: 0
+              maximum: 30
+              description: Кількість хлібних одиниць.
+    InsulinEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventBase'
+        - type: object
+          required: [insulinUnits, insulinType]
+          properties:
+            insulinUnits:
+              type: number
+              format: double
+              minimum: 0.05
+              maximum: 30
+              description: Доза інсуліну, од.
+            insulinType:
+              type: string
+              enum: [BOLUS, BASAL]
+
+    EventCreateRequest:
+      oneOf:
+        - $ref: '#/components/schemas/GlucoseEvent'
+        - $ref: '#/components/schemas/CarbsEvent'
+        - $ref: '#/components/schemas/InsulinEvent'
+      discriminator:
+        propertyName: eventType
+        mapping:
+          GLUCOSE: '#/components/schemas/GlucoseEvent'
+          CARBS: '#/components/schemas/CarbsEvent'
+          INSULIN: '#/components/schemas/InsulinEvent'
+
+    EventAccepted:
+      type: object
+      required: [eventId, patientId, eventType, occurredAt, receivedAt, status]
+      properties:
+        eventId:
+          type: string
+          format: uuid
+          description: Ідентифікатор події (UUIDv7), ключ ідемпотентності споживачів Kafka.
+        patientId:
+          type: string
+          format: uuid
+        eventType:
+          $ref: '#/components/schemas/EventType'
+        occurredAt:
+          type: string
+          format: date-time
+        receivedAt:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [ACCEPTED]
+
+    Streak:
+      type: object
+      required: [current, best, todayGlucoseCount, requiredPerDay, timezone]
+      properties:
+        current:
+          type: integer
+          minimum: 0
+        best:
+          type: integer
+          minimum: 0
+        lastQualifiedDate:
+          type: string
+          format: date
+          nullable: true
+        todayGlucoseCount:
+          type: integer
+          minimum: 0
+        requiredPerDay:
+          type: integer
+          minimum: 1
+          description: Мінімальна кількість подій глюкози на добу (SRS-FUN-09, за замовчуванням 4).
+        timezone:
+          type: string
+          maxLength: 64
+          description: Часовий пояс IANA пацієнта.
+
+    AchievementAward:
+      type: object
+      required: [achievementId, title, awardedAt]
+      properties:
+        achievementId:
+          type: string
+          pattern: '^[A-Z0-9_]{3,40}$'
+        title:
+          type: string
+          maxLength: 80
+        awardedAt:
+          type: string
+          format: date-time
+
+    CompanionState:
+      type: object
+      required: [patientId, level, xpTotal, xpToNextLevel, streak, mood, recentAchievements, version, updatedAt]
+      properties:
+        patientId:
+          type: string
+          format: uuid
+        level:
+          type: integer
+          minimum: 1
+        xpTotal:
+          type: integer
+          format: int64
+          minimum: 0
+        xpToNextLevel:
+          type: integer
+          minimum: 0
+        streak:
+          $ref: '#/components/schemas/Streak'
+        mood:
+          type: string
+          enum: [HAPPY, CALM, SLEEPY]
+          description: Визначається активністю реєстрації подій, а не значеннями глюкози.
+        recentAchievements:
+          type: array
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/AchievementAward'
+        version:
+          type: integer
+          format: int64
+        updatedAt:
+          type: string
+          format: date-time
+
+    TargetRange:
+      type: object
+      required: [lowMmolL, highMmolL]
+      properties:
+        lowMmolL:
+          type: number
+          example: 3.9
+        highMmolL:
+          type: number
+          example: 10.0
+
+    TrendBucket:
+      type: object
+      required: [bucketStart, readingsCount]
+      properties:
+        bucketStart:
+          type: string
+          format: date-time
+        readingsCount:
+          type: integer
+          minimum: 0
+        meanMmolL:
+          type: number
+          nullable: true
+        minMmolL:
+          type: number
+          nullable: true
+        maxMmolL:
+          type: number
+          nullable: true
+
+    GlucoseSummary:
+      type: object
+      required: [patientId, from, to, bucket, timezone, targetRange, readingsCount, dataCoveragePercent,
+                 timeInRangePercent, timeBelowRangePercent, timeAboveRangePercent, trend]
+      properties:
+        patientId:
+          type: string
+          format: uuid
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        bucket:
+          type: string
+          enum: [HOUR, DAY]
+        timezone:
+          type: string
+          maxLength: 64
+        targetRange:
+          $ref: '#/components/schemas/TargetRange'
+        readingsCount:
+          type: integer
+          minimum: 0
+        dataCoveragePercent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Частка фактичних вимірів від очікуваних (1 вимір на 5 хв).
+        timeInRangePercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        timeBelowRangePercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        timeAboveRangePercent:
+          type: number
+          minimum: 0
+          maximum: 100
+        meanMmolL:
+          type: number
+          nullable: true
+          description: null, якщо readingsCount = 0.
+        cvPercent:
+          type: number
+          nullable: true
+          description: Коефіцієнт варіації; null, якщо readingsCount < 2.
+        trend:
+          type: array
+          maxItems: 336
+          items:
+            $ref: '#/components/schemas/TrendBucket'
+
+    DeviceRegistration:
+      type: object
+      required: [platform, pushToken]
+      additionalProperties: false
+      properties:
+        platform:
+          type: string
+          enum: [FCM, APNS]
+        pushToken:
+          type: string
+          minLength: 32
+          maxLength: 4096
+        appVersion:
+          type: string
+          maxLength: 32
+          pattern: '^\d+\.\d+\.\d+$'
+
+    PatientSummary:
+      type: object
+      required: [patientId, displayName, birthYear, relation, scopes]
+      properties:
+        patientId:
+          type: string
+          format: uuid
+        displayName:
+          type: string
+          maxLength: 100
+        birthYear:
+          type: integer
+          minimum: 2000
+        relation:
+          type: string
+          enum: [SELF, GRANT]
+        scopes:
+          type: array
+          maxItems: 2
+          items:
+            type: string
+            enum: [READ_METRICS, WRITE_EVENTS]
+
+    PatientPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/PatientSummary'
+        nextCursor:
+          type: string
+          maxLength: 128
+          nullable: true
+
+    ValidationError:
+      type: object
+      required: [pointer, code]
+      properties:
+        pointer:
+          type: string
+          description: JSON Pointer (RFC 6901) на поле запиту.
+        code:
+          type: string
+          enum: [REQUIRED, OUT_OF_RANGE, INVALID_FORMAT, UNKNOWN_FIELD, INVALID_PERIOD, INVALID_CURSOR]
+        message:
+          type: string
+          maxLength: 200
+
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details.
+      required: [type, title, status, code, requestId]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+          enum:
+            - MALFORMED_REQUEST
+            - IDEMPOTENCY_KEY_MISSING
+            - IDEMPOTENCY_KEY_REUSED
+            - IDEMPOTENCY_IN_PROGRESS
+            - VALIDATION_FAILED
+            - INVALID_PERIOD
+            - TOKEN_INVALID
+            - ACCESS_DENIED
+            - PATIENT_NOT_FOUND
+            - PAYLOAD_TOO_LARGE
+            - UNSUPPORTED_MEDIA_TYPE
+            - RATE_LIMITED
+            - INTERNAL_ERROR
+            - DEPENDENCY_UNAVAILABLE
+        requestId:
+          type: string
+          format: uuid
+        errors:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/ValidationError'

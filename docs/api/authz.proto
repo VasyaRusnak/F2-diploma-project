@@ -1,0 +1,99 @@
+// Внутрішній контракт Auth and Audit Service (NestJS).
+// Клієнти: Ingestion Service (GrpcPolicyClient), BFF Service, Reminder Service.
+// Транспорт: gRPC / HTTP/2 у внутрішній мережі Docker; service JWT у метаданих
+// `authorization: Bearer <token>`.
+// Статуси помилок: INVALID_ARGUMENT (некоректний UUID або ACTION_UNSPECIFIED),
+// UNAUTHENTICATED (відсутній або недійсний service JWT), PERMISSION_DENIED
+// (роль сервісу не має права на метод), UNAVAILABLE (PostgreSQL недоступний),
+// DEADLINE_EXCEEDED (дедлайн клієнта: Authorize 200 мс, WriteAuditRecord 300 мс,
+// ListNotificationTargets 1 с).
+// Відмова в доступі до даних пацієнта не є помилкою RPC: повертається allowed = false.
+
+syntax = "proto3";
+
+package glucobuddy.authz.v1;
+
+option go_package = "github.com/VasyaRusnak/F2-diploma-project/gen/authz/v1;authzv1";
+
+import "google/protobuf/timestamp.proto";
+
+service AuthorizationService {
+  // SRS-FUN-17: RBAC + ABAC за активним AccessGrant.
+  rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+  // SRS-FUN-18: запис в аудит-журнал (append-only).
+  rpc WriteAuditRecord(WriteAuditRecordRequest) returns (WriteAuditRecordResponse);
+  // SRS-FUN-14, SRS-FUN-15: пристрої пацієнта та опікунів для push-доставки.
+  rpc ListNotificationTargets(ListNotificationTargetsRequest) returns (ListNotificationTargetsResponse);
+}
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_WRITE_EVENTS = 1;
+  ACTION_READ_COMPANION = 2;
+  ACTION_READ_METRICS = 3;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_PATIENT = 1;
+  ROLE_CAREGIVER = 2;
+  ROLE_CLINICIAN = 3;
+  ROLE_SERVICE_CGM = 4;
+}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_ALLOWED = 1;
+  AUDIT_OUTCOME_DENIED = 2;
+}
+
+enum PushPlatform {
+  PUSH_PLATFORM_UNSPECIFIED = 0;
+  PUSH_PLATFORM_FCM = 1;
+  PUSH_PLATFORM_APNS = 2;
+}
+
+message AuthorizeRequest {
+  string subject_id = 1;  // UUID app_user.id
+  string patient_id = 2;  // UUID patient.id
+  Action action = 3;
+  string request_id = 4;  // UUID, кореляція з аудитом
+}
+
+message AuthorizeResponse {
+  bool allowed = 1;
+  string reason = 2;            // NO_ACTIVE_GRANT, SCOPE_MISSING, OWNER, GRANT
+  int32 cache_ttl_seconds = 3;  // ≤ 30 (TTL-кеш GrpcPolicyClient)
+}
+
+message WriteAuditRecordRequest {
+  string user_id = 1;
+  string patient_id = 2;
+  Action action = 3;
+  string resource = 4;   // наприклад, /v1/patients/{id}/metrics/glucose-summary
+  string request_id = 5;
+  string trace_id = 6;   // W3C trace-id, 32 hex
+  AuditOutcome outcome = 7;
+  google.protobuf.Timestamp occurred_at = 8;
+}
+
+message WriteAuditRecordResponse {
+  int64 audit_id = 1;
+}
+
+message ListNotificationTargetsRequest {
+  string patient_id = 1;
+  bool include_caregivers = 2;  // true для ескалації (SRS-FUN-15)
+}
+
+message NotificationTarget {
+  string user_id = 1;
+  Role role = 2;
+  string installation_id = 3;
+  PushPlatform platform = 4;
+  string push_token = 5;  // розшифрований токен, передається лише всередині мережі
+}
+
+message ListNotificationTargetsResponse {
+  repeated NotificationTarget targets = 1;
+}
