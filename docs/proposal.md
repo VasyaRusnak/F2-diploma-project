@@ -4,7 +4,7 @@
 
 **Українською:** «Цукровий Компаньйон» — гейміфікована система дистанційного моніторингу та підтримки терапевтичної дисципліни дітей з цукровим діабетом I типу
 
-**English:** *GlucoBuddy — a gamified remote-monitoring and adherence-support system for pediatric Type 1 diabetes management*
+**English:** _GlucoBuddy — a gamified remote-monitoring and adherence-support system for pediatric Type 1 diabetes management_
 
 ## 2. Актуальність та проблематика
 
